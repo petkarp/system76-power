@@ -72,11 +72,42 @@ pub(crate) fn pci_runtime_pm_support() -> bool {
     PCI_RUNTIME_PM.load(Ordering::SeqCst)
 }
 
+#[derive(Default)]
+struct ProfileState {
+    active: String,
+    // A failed switch may have changed hardware even if active didn't change.
+    dirty: bool,
+}
+
+impl ProfileState {
+    fn apply(
+        &mut self,
+        name: &str,
+        configure: impl FnOnce(&mut Vec<ProfileError>),
+    ) -> Result<bool, String> {
+        if !self.dirty && self.active == name {
+            return Ok(false);
+        }
+
+        let mut errors = Vec::new();
+        configure(&mut errors);
+        self.dirty = !errors.is_empty();
+        if self.dirty {
+            let mut message = String::from("Errors found when setting profile:");
+            for error in errors {
+                message.push_str(&format!("\n    - {error}"));
+            }
+            return Err(message);
+        }
+        self.active = name.into();
+        Ok(true)
+    }
+}
+
 struct PowerDaemon {
     initial_set: bool,
     graphics: Graphics,
-    power_profile: String,
-    profile_errors: Vec<ProfileError>,
+    profile: ProfileState,
     held_profiles: Vec<(u32, &'static str, String, String)>,
     profile_ids: u32,
     connections: Option<(zbus::Connection, zbus::Connection, zbus::Connection)>,
@@ -89,8 +120,7 @@ impl PowerDaemon {
         Ok(Self {
             initial_set: false,
             graphics,
-            power_profile: String::new(),
-            profile_errors: Vec::new(),
+            profile: ProfileState::default(),
             held_profiles: Vec::new(),
             profile_ids: 0,
             connections: None,
@@ -103,27 +133,11 @@ impl PowerDaemon {
         func: fn(&mut Vec<ProfileError>, bool),
         name: &str,
     ) -> Result<(), String> {
-        if self.power_profile == name {
-            log::info!("profile was already set");
-            return Ok(());
+        let initial = self.initial_set;
+        if self.profile.apply(name, |errors| func(errors, initial))? {
+            let _res = System76Power::power_profile_switch(context, name).await;
         }
-
-        let _res = System76Power::power_profile_switch(context, name).await;
-
-        func(&mut self.profile_errors, self.initial_set);
-
-        self.power_profile = name.into();
-
-        if self.profile_errors.is_empty() {
-            Ok(())
-        } else {
-            let mut error_message = String::from("Errors found when setting profile:");
-            for error in self.profile_errors.drain(..) {
-                error_message = format!("{}\n    - {}", error_message, error);
-            }
-
-            Err(error_message)
-        }
+        Ok(())
     }
 }
 
@@ -136,7 +150,7 @@ impl System76Power {
             let this = self.0.lock().await;
             let Some((_, upp, hadess)) = this.connections.clone() else { return };
 
-            let profile = system76_profile_to_upp_str(&this.power_profile);
+            let profile = system76_profile_to_upp_str(&this.profile.active);
             (upp, hadess, profile)
         };
 
@@ -229,7 +243,7 @@ impl System76Power {
 
     #[dbus_interface(out_args("profile"))]
     async fn get_profile(&self) -> zbus::fdo::Result<String> {
-        Ok(self.0.lock().await.power_profile.clone())
+        Ok(self.0.lock().await.profile.active.clone())
     }
 
     #[dbus_interface(out_args("required"))]
@@ -436,7 +450,9 @@ impl UPowerPowerProfiles {
             }
         }
 
-        self.set_active_profile(set_profile).await;
+        if let Err(err) = self.set_active_profile(set_profile).await {
+            log::error!("Failed to apply held profile: {err}");
+        }
     }
 }
 
@@ -493,27 +509,25 @@ impl UPowerPowerProfiles {
 
     #[dbus_interface(property)]
     async fn active_profile(&self) -> &str {
-        system76_profile_to_upp_str(self.0.lock().await.power_profile.as_str())
+        system76_profile_to_upp_str(self.0.lock().await.profile.active.as_str())
     }
 
     #[dbus_interface(property)]
-    async fn set_active_profile(&mut self, profile: &str) {
+    async fn set_active_profile(&mut self, profile: &str) -> zbus::fdo::Result<()> {
         let (func, profile): (fn(&mut Vec<ProfileError>, bool), &'static str) = match profile {
             "power-saver" => (battery, "Battery"),
             "balanced" => (balanced, "Balanced"),
             "performance" => (performance, "Performance"),
-            _ => return,
+            _ => return Err(zbus::fdo::Error::InvalidArgs(profile.into())),
         };
 
         let mut this = self.0.lock().await;
         let Some((ref connection, ..)) = this.connections else {
-            return;
+            return Err(zbus_error_from_display("Missing daemon connection"));
         };
-
-        if let Ok(context) = zbus::SignalContext::new(connection, DBUS_PATH) {
-            let _res =
-                this.apply_profile(&context, func, profile).await.map_err(zbus_error_from_display);
-        }
+        let context = zbus::SignalContext::new(connection, DBUS_PATH)
+            .map_err(zbus_error_from_display)?;
+        this.apply_profile(&context, func, profile).await.map_err(zbus_error_from_display)
     }
 
     #[dbus_interface(property)]
@@ -573,7 +587,7 @@ impl NetHadessPowerProfiles {
     }
 
     #[dbus_interface(property)]
-    async fn set_active_profile(&mut self, profile: &str) {
+    async fn set_active_profile(&mut self, profile: &str) -> zbus::fdo::Result<()> {
         self.0.set_active_profile(profile).await
     }
 
@@ -750,4 +764,27 @@ fn system76_profile_to_upp_str(system76_profile: &str) -> &'static str {
 
 fn zbus_error_from_display<E: Display>(why: E) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(format!("{}", why))
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn failed_switch_allows_retry_or_restore() {
+        for next in ["Balanced", "Battery"] {
+            let mut state = ProfileState::default();
+            assert!(state.apply("Balanced", |_| {}).unwrap());
+            let err = state
+                .apply("Battery", |errors| {
+                    errors.push(ProfileError::CpuFreq(std::io::Error::other("write failed")));
+                })
+                .unwrap_err();
+            assert!(err.contains("write failed"));
+            assert_eq!(state.active, "Balanced");
+            assert!(state.apply(next, |_| {}).unwrap());
+            assert_eq!(state.active, next);
+            assert!(!state.apply(next, |_| panic!("duplicate write")).unwrap());
+        }
+    }
 }

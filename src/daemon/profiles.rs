@@ -71,20 +71,7 @@ pub fn balanced(errors: &mut Vec<ProfileError>, set_brightness: bool) {
         catch!(errors, pci_device_runtime_pm(RuntimePowerManagement::On));
     }
 
-    // Set to balanced profile.
-    crate::cpufreq::set(Profile::Balanced, 100);
-
-    // Control Intel PState values, if they exist.
-    catch!(
-        errors,
-        pstate_values(
-            PStateValues::default()
-                .hwp_dynamic_boost(true)
-                .min_perf_pct(0)
-                .max_perf_pct(100)
-                .no_turbo(false)
-        )
-    );
+    configure_cpu(Profile::Balanced, errors);
 
     if let Some(model_profiles) = ModelProfiles::new() {
         catch!(errors, model_profiles.balanced.set());
@@ -102,17 +89,7 @@ pub fn performance(errors: &mut Vec<ProfileError>, _set_brightness: bool) {
     LaptopMode.set(b"0");
     RadeonDevice::get_devices().for_each(|dev| dev.set_profiles("high", "performance", "auto"));
     catch!(errors, scsi_host_link_time_pm_policy(&["med_power_with_dipm", "max_performance"]));
-    crate::cpufreq::set(Profile::Performance, 100);
-    catch!(
-        errors,
-        pstate_values(
-            PStateValues::default()
-                .hwp_dynamic_boost(true)
-                .min_perf_pct(0)
-                .max_perf_pct(100)
-                .no_turbo(false)
-        )
-    );
+    configure_cpu(Profile::Performance, errors);
 
     if pci_runtime_pm_support() {
         catch!(errors, pci_device_runtime_pm(RuntimePowerManagement::Off));
@@ -134,12 +111,7 @@ pub fn battery(errors: &mut Vec<ProfileError>, set_brightness: bool) {
     LaptopMode.set(b"2");
     RadeonDevice::get_devices().for_each(|dev| dev.set_profiles("low", "battery", "low"));
     catch!(errors, scsi_host_link_time_pm_policy(&["min_power", "min_power"]));
-    crate::cpufreq::set(Profile::Battery, 50);
-
-    catch!(
-        errors,
-        pstate_values(PStateValues::default().min_perf_pct(0).max_perf_pct(50).no_turbo(true))
-    );
+    configure_cpu(Profile::Battery, errors);
 
     if set_brightness {
         catch!(errors, iterate_backlights(Backlight::iter(), &Brightness::set_if_lower_than, 10));
@@ -152,6 +124,61 @@ pub fn battery(errors: &mut Vec<ProfileError>, set_brightness: bool) {
 
     if let Some(model_profiles) = ModelProfiles::new() {
         catch!(errors, model_profiles.battery.set());
+    }
+}
+
+fn configure_cpu(profile: Profile, errors: &mut Vec<ProfileError>) {
+    use crate::cpufreq;
+    let intel = Path::new("/sys/devices/system/cpu/intel_pstate");
+    let restricted = || {
+        if !intel.join("max_perf_pct").try_exists()? {
+            return Ok(false);
+        }
+        match fs::read_to_string(intel.join("no_turbo"))?.trim() {
+            "1" => Ok(true),
+            "0" => Ok(false),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid no_turbo value")),
+        }
+    };
+    apply_cpu(profile, errors, restricted, pstate_values, |percent| {
+        cpufreq::apply(Path::new(cpufreq::POLICIES), profile, percent)
+    });
+}
+
+fn apply_cpu(
+    profile: Profile,
+    errors: &mut Vec<ProfileError>,
+    restricted: impl FnOnce() -> io::Result<bool>,
+    pstate: impl FnOnce(PStateValues) -> Result<(), PStateError>,
+    policies: impl FnOnce(u8) -> Vec<io::Error>,
+) {
+    if matches!(profile, Profile::Battery) {
+        // With Turbo already disabled cpuinfo_max_freq reports base frequency.
+        // On retry let max_perf_pct enforce 50% without halving base again.
+        match restricted() {
+            Ok(off) => errors.extend(
+                policies(if off { 100 } else { 50 }).into_iter().map(ProfileError::CpuFreq),
+            ),
+            Err(e) => errors.push(ProfileError::CpuFreq(e)),
+        }
+        catch!(
+            errors,
+            pstate(PStateValues::default().min_perf_pct(0).max_perf_pct(50).no_turbo(true))
+        );
+    } else {
+        // intel_pstate only exposes Turbo frequencies after clearing no_turbo.
+        // Writing limits before that can pin the next profile at base frequency.
+        catch!(
+            errors,
+            pstate(
+                PStateValues::default()
+                    .hwp_dynamic_boost(true)
+                    .min_perf_pct(0)
+                    .max_perf_pct(100)
+                    .no_turbo(false)
+            )
+        );
+        errors.extend(policies(100).into_iter().map(ProfileError::CpuFreq));
     }
 }
 
@@ -338,6 +365,69 @@ impl ModelProfiles {
                 },
             }),
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn restore_turbo_before_reading_limits() {
+        for profile in [Profile::Balanced, Profile::Performance] {
+            let restricted = Cell::new(true);
+            let mut errors = Vec::new();
+            apply_cpu(
+                profile,
+                &mut errors,
+                || Ok(restricted.get()),
+                |values| {
+                    restricted.set(values.no_turbo);
+                    assert_eq!(values.max_perf_pct, 100);
+                    Ok(())
+                },
+                |percent| {
+                    assert!(!restricted.get());
+                    assert_eq!(percent, 100);
+                    vec![]
+                },
+            );
+            assert!(errors.is_empty());
+        }
+    }
+
+    #[test]
+    fn battery_retry_does_not_halve_base_frequency() {
+        let restricted = Cell::new(false);
+        for retry in [false, true] {
+            let mut errors = Vec::new();
+            apply_cpu(
+                Profile::Battery,
+                &mut errors,
+                || Ok(restricted.get()),
+                |values| {
+                    restricted.set(values.no_turbo);
+                    assert_eq!(values.max_perf_pct, 50);
+                    Ok(())
+                },
+                |percent| {
+                    assert_eq!(restricted.get(), retry);
+                    let reported = if restricted.get() { 2100 } else { 4700 };
+                    assert_eq!(
+                        reported * u32::from(percent) / 100,
+                        if retry { 2100 } else { 2350 }
+                    );
+                    if retry {
+                        vec![]
+                    } else {
+                        vec![io::Error::other("partial write")]
+                    }
+                },
+            );
+            assert!(restricted.get());
+            assert_eq!(errors.is_empty(), retry);
         }
     }
 }

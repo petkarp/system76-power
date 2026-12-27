@@ -34,6 +34,7 @@ zbus_polkit = { version = "3.0.0", features = ["tokio"] }
 zvariant = "3.15.2"
 
 [dev-dependencies]
+tempfile = "3"
 env_logger = "0.11"
 
 [lints.clippy]

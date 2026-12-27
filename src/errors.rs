@@ -7,6 +7,8 @@ use std::{io, path::PathBuf, process};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
+    #[error("failed to set CPU frequency policy: {0}")]
+    CpuFreq(io::Error),
     #[error("failed to set backlight profiles: {0}")]
     Backlight(#[from] BacklightError),
     #[error("failed to set disk power profiles: {0}")]

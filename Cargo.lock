@@ -1413,6 +1413,7 @@ dependencies = [
  "serde_json",
  "sysfs-class",
  "system76-power-zbus",
+ "tempfile",
  "thiserror",
  "tokio",
  "zbus",
